@@ -1,0 +1,1701 @@
+#pragma once
+
+#include <JuceHeader.h>
+#include "NamLibrary.h"
+#include "NAM/get_dsp.h"
+
+#include <atomic>
+#include <cmath>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+struct FastBiquad
+{
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0;
+    double a1 = 0.0, a2 = 0.0;
+    double z1 = 0.0, z2 = 0.0;
+
+    void reset() noexcept { z1 = 0.0; z2 = 0.0; }
+
+    void setPeak (double fc, double q, double db, double sr) noexcept
+    {
+        fc = juce::jlimit (20.0, sr * 0.45, fc);
+        q  = juce::jlimit (0.1, 12.0, q);
+        const double A = std::pow (10.0, db * 0.025);
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / sr;
+        const double cw = std::cos (w0), sw = std::sin (w0);
+        const double alpha = sw / (2.0 * q);
+        const double a0 = 1.0 + alpha / A;
+        b0 = (1.0 + alpha * A) / a0;
+        b1 = (-2.0 * cw) / a0;
+        b2 = (1.0 - alpha * A) / a0;
+        a1 = (-2.0 * cw) / a0;
+        a2 = (1.0 - alpha / A) / a0;
+    }
+
+    void setLowShelf (double fc, double q, double db, double sr) noexcept
+    {
+        fc = juce::jlimit (20.0, sr * 0.45, fc);
+        const double A = std::pow (10.0, db * 0.025);
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / sr;
+        const double cw = std::cos (w0), sw = std::sin (w0);
+        const double alpha = sw / (2.0 * q);
+        const double sqA = 2.0 * std::sqrt (A) * alpha;
+        const double a0 = (A + 1.0) + (A - 1.0) * cw + sqA;
+        b0 = (A * ((A + 1.0) - (A - 1.0) * cw + sqA)) / a0;
+        b1 = (2.0 * A * ((A - 1.0) - (A + 1.0) * cw)) / a0;
+        b2 = (A * ((A + 1.0) - (A - 1.0) * cw - sqA)) / a0;
+        a1 = (-2.0 * ((A - 1.0) + (A + 1.0) * cw)) / a0;
+        a2 = ((A + 1.0) + (A - 1.0) * cw - sqA) / a0;
+    }
+
+    void setHighShelf (double fc, double q, double db, double sr) noexcept
+    {
+        fc = juce::jlimit (20.0, sr * 0.45, fc);
+        const double A = std::pow (10.0, db * 0.025);
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / sr;
+        const double cw = std::cos (w0), sw = std::sin (w0);
+        const double alpha = sw / (2.0 * q);
+        const double sqA = 2.0 * std::sqrt (A) * alpha;
+        const double a0 = (A + 1.0) - (A - 1.0) * cw + sqA;
+        b0 = (A * ((A + 1.0) + (A - 1.0) * cw + sqA)) / a0;
+        b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * cw)) / a0;
+        b2 = (A * ((A + 1.0) + (A - 1.0) * cw - sqA)) / a0;
+        a1 = (2.0 * ((A - 1.0) - (A + 1.0) * cw)) / a0;
+        a2 = ((A + 1.0) - (A - 1.0) * cw - sqA) / a0;
+    }
+
+    void setHighPass (double fc, double q, double sr) noexcept
+    {
+        fc = juce::jlimit (20.0, sr * 0.45, fc);
+        q  = juce::jlimit (0.3, 4.0, q);
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / sr;
+        const double cw = std::cos (w0), sw = std::sin (w0);
+        const double alpha = sw / (2.0 * q);
+        const double a0 = 1.0 + alpha;
+        b0 = ((1.0 + cw) * 0.5) / a0;
+        b1 = (-(1.0 + cw)) / a0;
+        b2 = ((1.0 + cw) * 0.5) / a0;
+        a1 = (-2.0 * cw) / a0;
+        a2 = (1.0 - alpha) / a0;
+    }
+
+    void setLowPass (double fc, double q, double sr) noexcept
+    {
+        fc = juce::jlimit (200.0, sr * 0.47, fc);
+        q  = juce::jlimit (0.3, 4.0, q);
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / sr;
+        const double cw = std::cos (w0), sw = std::sin (w0);
+        const double alpha = sw / (2.0 * q);
+        const double a0 = 1.0 + alpha;
+        b0 = ((1.0 - cw) * 0.5) / a0;
+        b1 = (1.0 - cw) / a0;
+        b2 = ((1.0 - cw) * 0.5) / a0;
+        a1 = (-2.0 * cw) / a0;
+        a2 = (1.0 - alpha) / a0;
+    }
+
+    inline float process (float x) noexcept
+    {
+        const double y = b0 * static_cast<double> (x) + z1;
+        z1 = b1 * static_cast<double> (x) - a1 * y + z2;
+        z2 = b2 * static_cast<double> (x) - a2 * y;
+        return static_cast<float> (y);
+    }
+};
+
+struct ABState
+{
+    juce::String namPath;
+    std::unique_ptr<juce::XmlElement> paramsXml;
+};
+
+class NAMPlayerAudioProcessor : public juce::AudioProcessor
+{
+public:
+    NAMPlayerAudioProcessor();
+    ~NAMPlayerAudioProcessor() override = default;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "NAMPlayer"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.5; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    // Library access
+    NamLibrary& getLibrary() noexcept { return library; }
+    const NamLibrary& getLibrary() const noexcept { return library; }
+
+    // NAM loading
+    bool loadNamFile (const juce::File& file);
+    void clearNam();
+    juce::String getActiveNamPath() const { return activeNamPath; }
+    juce::String getActiveNamName() const { return activeNamName; }
+    juce::String getStatusText() const { return statusText; }
+    double getCurrentSampleRate() const noexcept { return currentSR; }
+
+    // Optional DI IR loader (OFF by default — only for DI heads)
+    void loadIrFile (const juce::File& file);
+    void clearIr();
+    juce::String getIrName() const { return irName; }
+    bool isIrLoaded() const noexcept { return irLoaded.load(); }
+
+    // A / B compare
+    void switchAB (bool toB);
+    void copyActiveToOtherAB();
+    bool isSlotB() const noexcept { return slotBActive; }
+
+    // Live meters
+    std::atomic<float> meterIn { 0.0f };
+    std::atomic<float> meterOutL { 0.0f };
+    std::atomic<float> meterOutR { 0.0f };
+    std::atomic<bool>  meterGateOpen { true };
+
+    juce::AudioProcessorValueTreeState apvts;
+    static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+
+private:
+    static float computeLoudnessMakeupLin (const juce::String& jsonText, double targetDb = -14.0) noexcept;
+    void saveCurrentToSlot (ABState& slot);
+    void restoreFromSlot (const ABState& slot);
+
+    NamLibrary library;
+
+    double currentSR = 48000.0;
+    int currentBlockSize = 512;
+
+    std::mutex modelMutex;
+    std::unique_ptr<nam::DSP> activeModel;
+    std::vector<NAM_SAMPLE> scratchIn, scratchOut;
+    float modelMakeupLin = 1.0f;
+
+    juce::String activeNamPath;
+    juce::String activeNamName { "None" };
+    juce::String statusText { "Ready" };
+
+    // A / B slots
+    ABState slotA, slotB;
+    bool slotBActive = false;
+
+    // Optional single IR (OFF by default)
+    juce::dsp::Convolution irConv;
+    std::atomic<bool> irLoaded { false };
+    juce::String irPath;
+    juce::String irName { "Off (Amp+Cab)" };
+
+    // Surgical 3-Band Tone Stack + HPF / LPF + Dual Doubler Tilt
+    FastBiquad bassFilt, midFilt, trebFilt;
+    FastBiquad hpfL, hpfR, lpfL, lpfR;
+    FastBiquad dblTiltL, dblTiltR;
+
+    // Smooth RMS-based Soft-Floor Hysteresis Noise Gate
+    float ngRmsSq = 0.0f;
+    float ngGain = 1.0f;
+    int   ngHoldCnt = 0;
+    bool  ngIsOpen = true;
+
+    // DC Blocker
+    float dcX1L = 0.0f, dcY1L = 0.0f;
+    float dcX1R = 0.0f, dcY1R = 0.0f;
+    float dcR = 0.998f;
+
+    // Parameter smoothing
+    float smIn = 1.0f;
+    float smOut = 1.0f;
+    float smBass = 0.0f, smMid = 0.0f, smTreb = 0.0f;
+    float smHpf = 40.0f, smLpf = 14000.0f;
+
+    // Stereo Doubler
+    std::vector<float> dblBuf;
+    size_t dblPos = 0;
+    double dblLfoPhase = 0.0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NAMPlayerAudioProcessor)
+};
+
+#pragma once
+
+#include <JuceHeader.h>
+#include <algorithm>
+#include <vector>
+
+struct NamLibraryItem
+{
+    juce::String name;      // Display name (filename without .nam)
+    juce::String folder;    // Category / subfolder name (e.g. "Petrucci", "General")
+    juce::String filePath;  // Full path inside %APPDATA%/NAMPlayer/Library/...
+    juce::String sha256;    // Deduplication hash
+    bool favorite = false;
+};
+
+class NamLibrary
+{
+public:
+    NamLibrary()
+    {
+        load();
+    }
+
+    static juce::File getRootDir()
+    {
+       #if JUCE_WINDOWS
+        auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+                       .getChildFile ("NAMPlayer");
+       #else
+        auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+                       .getChildFile ("NAMPlayer");
+       #endif
+        if (! dir.exists())
+            dir.createDirectory();
+        return dir;
+    }
+
+    static juce::File getLibraryDir()
+    {
+        auto dir = getRootDir().getChildFile ("Library");
+        if (! dir.exists())
+            dir.createDirectory();
+        return dir;
+    }
+
+    static juce::File getIndexFile()
+    {
+        return getRootDir().getChildFile ("library.json");
+    }
+
+    void load()
+    {
+        items.clear();
+        auto idxFile = getIndexFile();
+        if (! idxFile.existsAsFile())
+            return;
+
+        auto parsed = juce::JSON::parse (idxFile.loadFileAsString());
+        if (auto* arr = parsed.getArray())
+        {
+            for (const auto& v : *arr)
+            {
+                if (auto* obj = v.getDynamicObject())
+                {
+                    NamLibraryItem it;
+                    it.name     = obj->getProperty ("name").toString();
+                    it.folder   = obj->getProperty ("folder").toString();
+                    it.filePath = obj->getProperty ("filePath").toString();
+                    it.sha256   = obj->getProperty ("sha256").toString();
+                    it.favorite = static_cast<bool> (obj->getProperty ("favorite"));
+
+                    if (it.folder.isEmpty())
+                        it.folder = "General";
+
+                    if (it.filePath.isNotEmpty() && juce::File (it.filePath).existsAsFile())
+                        items.push_back (it);
+                }
+            }
+        }
+        sortItems();
+    }
+
+    void save() const
+    {
+        juce::Array<juce::var> arr;
+        for (const auto& it : items)
+        {
+            auto* obj = new juce::DynamicObject();
+            obj->setProperty ("name",     it.name);
+            obj->setProperty ("folder",   it.folder);
+            obj->setProperty ("filePath", it.filePath);
+            obj->setProperty ("sha256",   it.sha256);
+            obj->setProperty ("favorite", it.favorite);
+            arr.add (juce::var (obj));
+        }
+        getIndexFile().replaceWithText (juce::JSON::toString (juce::var (arr), false));
+    }
+
+    // Returns number of newly imported files (skips duplicates by SHA-256)
+    int importPaths (const juce::StringArray& paths, const juce::String& forcedFolder = {})
+    {
+        int added = 0;
+        for (const auto& p : paths)
+        {
+            juce::File f (p);
+            if (f.isDirectory())
+            {
+                const juce::String folderName = forcedFolder.isNotEmpty() ? forcedFolder : sanitizeFolder (f.getFileName());
+                juce::Array<juce::File> found;
+                f.findChildFiles (found, juce::File::findFiles, true, "*.nam");
+                for (const auto& sub : found)
+                {
+                    juce::String cat = folderName;
+                    // If nested subfolder exists inside dropped folder, use immediate parent folder name
+                    if (sub.getParentDirectory() != f)
+                        cat = sanitizeFolder (sub.getParentDirectory().getFileName());
+                    if (importSingleFile (sub, cat))
+                        ++added;
+                }
+            }
+            else if (f.existsAsFile() && f.hasFileExtension (".nam"))
+            {
+                const juce::String cat = forcedFolder.isNotEmpty()
+                                             ? sanitizeFolder (forcedFolder)
+                                             : "General";
+                if (importSingleFile (f, cat))
+                    ++added;
+            }
+        }
+
+        if (added > 0)
+        {
+            sortItems();
+            save();
+        }
+        return added;
+    }
+
+    bool toggleFavoriteByPath (const juce::String& filePath)
+    {
+        for (auto& it : items)
+        {
+            if (it.filePath == filePath)
+            {
+                it.favorite = ! it.favorite;
+                save();
+                return it.favorite;
+            }
+        }
+        return false;
+    }
+
+    bool deleteByPath (const juce::String& filePath)
+    {
+        for (size_t i = 0; i < items.size(); ++i)
+        {
+            if (items[i].filePath == filePath)
+            {
+                juce::File f (items[i].filePath);
+                if (f.existsAsFile() && f.isAChildOf (getLibraryDir()))
+                    f.deleteFile();
+                items.erase (items.begin() + static_cast<ptrdiff_t> (i));
+                save();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    juce::StringArray getFolders() const
+    {
+        juce::StringArray folders;
+        for (const auto& it : items)
+            if (it.folder.isNotEmpty() && ! folders.contains (it.folder))
+                folders.add (it.folder);
+        folders.sort (true);
+        return folders;
+    }
+
+    // folderFilter: "" = All, "__FAV__" = Favorites, otherwise exact folder name
+    std::vector<NamLibraryItem> getFiltered (const juce::String& folderFilter,
+                                             const juce::String& searchText) const
+    {
+        std::vector<NamLibraryItem> out;
+        const juce::String q = searchText.trim().toLowerCase();
+
+        for (const auto& it : items)
+        {
+            if (folderFilter == "__FAV__" && ! it.favorite)
+                continue;
+            if (folderFilter.isNotEmpty() && folderFilter != "__FAV__" && it.folder != folderFilter)
+                continue;
+            if (q.isNotEmpty() && ! it.name.toLowerCase().contains (q) && ! it.folder.toLowerCase().contains (q))
+                continue;
+            out.push_back (it);
+        }
+        return out;
+    }
+
+    int getTotalCount() const noexcept { return static_cast<int> (items.size()); }
+
+private:
+    static juce::String sanitizeFolder (const juce::String& raw)
+    {
+        auto s = raw.trim();
+        if (s.isEmpty()) return "General";
+        s = s.replaceCharacters ("\\/:*?\"<>|", "_________");
+        return s.substring (0, 64);
+    }
+
+    bool importSingleFile (const juce::File& src, const juce::String& folder)
+    {
+        if (! src.existsAsFile()) return false;
+
+        juce::MemoryBlock mb;
+        if (! src.loadFileAsData (mb) || mb.getSize() == 0)
+            return false;
+
+        const juce::String hash = juce::SHA256 (mb).toHexString();
+        for (const auto& existing : items)
+            if (existing.sha256 == hash)
+                return false; // Duplicate skipped
+
+        auto destDir = getLibraryDir().getChildFile (sanitizeFolder (folder));
+        if (! destDir.exists())
+            destDir.createDirectory();
+
+        auto destFile = destDir.getChildFile (src.getFileName());
+        if (destFile.existsAsFile())
+            destFile = destDir.getNonexistentChildFile (src.getFileNameWithoutExtension(), ".nam", false);
+
+        if (! destFile.replaceWithData (mb.getData(), mb.getSize()))
+            return false;
+
+        NamLibraryItem it;
+        it.name     = src.getFileNameWithoutExtension();
+        it.folder   = sanitizeFolder (folder);
+        it.filePath = destFile.getFullPathName();
+        it.sha256   = hash;
+        it.favorite = false;
+        items.push_back (it);
+        return true;
+    }
+
+    void sortItems()
+    {
+        std::sort (items.begin(), items.end(), [] (const NamLibraryItem& a, const NamLibraryItem& b)
+        {
+            const int fc = a.folder.compareIgnoreCase (b.folder);
+            if (fc != 0) return fc < 0;
+            return a.name.compareIgnoreCase (b.name) < 0;
+        });
+    }
+
+    std::vector<NamLibraryItem> items;
+};
+
+#include "PluginEditor.h"
+
+NAMPlayerAudioProcessorEditor::NAMPlayerAudioProcessorEditor (NAMPlayerAudioProcessor& p)
+    : AudioProcessorEditor (&p), processor (p)
+{
+    setLookAndFeel (&metalLnf);
+    setSize (980, 660);
+
+    // ---- Left Panel: Clean Library Browser ----
+    addAndMakeVisible (folderBox);
+    folderBox.onChange = [this]
+    {
+        const int id = folderBox.getSelectedId();
+        if (id <= 1)      currentFolderFilter = "";
+        else if (id == 2) currentFolderFilter = "__FAV__";
+        else              currentFolderFilter = folderBox.getText();
+        refreshList();
+    };
+
+    importBtn.setColour (juce::TextButton::buttonColourId,  juce::Colour (0xff2b1619));
+    importBtn.setColour (juce::TextButton::textColourOffId, juce::Colour (0xffff4757));
+    addAndMakeVisible (importBtn);
+    importBtn.onClick = [this]
+    {
+        fileChooser = std::make_unique<juce::FileChooser> ("Import NAM Profiles", juce::File{}, "*.nam");
+        fileChooser->launchAsync (juce::FileBrowserComponent::openMode
+                                      | juce::FileBrowserComponent::canSelectFiles
+                                      | juce::FileBrowserComponent::canSelectMultipleItems,
+                                  [this] (const juce::FileChooser& fc)
+                                  {
+                                      juce::StringArray paths;
+                                      for (const auto& f : fc.getResults())
+                                          paths.add (f.getFullPathName());
+                                      if (! paths.isEmpty())
+                                      {
+                                          const juce::String targetFolder =
+                                              (currentFolderFilter.isNotEmpty() && currentFolderFilter != "__FAV__")
+                                                  ? currentFolderFilter
+                                                  : juce::String{};
+                                          processor.getLibrary().importPaths (paths, targetFolder);
+                                          refreshFolderCombo (true);
+                                          refreshList();
+                                      }
+                                  });
+    };
+
+    searchBox.setTextToShowWhenEmpty ("Search...", juce::Colour (0xff5c6472));
+    searchBox.setColour (juce::TextEditor::backgroundColourId, juce::Colour (0xff0b0d11));
+    searchBox.setColour (juce::TextEditor::outlineColourId,    juce::Colour (0xff2e3440));
+    searchBox.setColour (juce::TextEditor::textColourId,       juce::Colour (0xffe5e9f0));
+    addAndMakeVisible (searchBox);
+    searchBox.onTextChange = [this] { refreshList(); };
+
+    favBtn.setColour (juce::TextButton::buttonColourId,  juce::Colour (0xff1d2129));
+    favBtn.setColour (juce::TextButton::textColourOffId, juce::Colour (0xffe5e9f0));
+    addAndMakeVisible (favBtn);
+    favBtn.onClick = [this]
+    {
+        const int row = namList.getSelectedRow();
+        if (row >= 0 && row < static_cast<int> (visibleItems.size()))
+        {
+            processor.getLibrary().toggleFavoriteByPath (visibleItems[static_cast<size_t> (row)].filePath);
+            refreshList();
+            namList.selectRow (juce::jlimit (0, std::max (0, getNumRows() - 1), row));
+        }
+    };
+
+    delBtn.setColour (juce::TextButton::buttonColourId,  juce::Colour (0xff3a171b));
+    delBtn.setColour (juce::TextButton::textColourOffId, juce::Colour (0xffff6b6b));
+    addAndMakeVisible (delBtn);
+    delBtn.onClick = [this]
+    {
+        const int row = namList.getSelectedRow();
+        if (row >= 0 && row < static_cast<int> (visibleItems.size()))
+        {
+            const juce::String path = visibleItems[static_cast<size_t> (row)].filePath;
+            if (processor.getActiveNamPath() == path)
+                processor.clearNam();
+            processor.getLibrary().deleteByPath (path);
+            refreshFolderCombo (true);
+            refreshList();
+        }
+    };
+
+    namList.setModel (this);
+    namList.setRowHeight (26);
+    namList.setColour (juce::ListBox::backgroundColourId, juce::Colour (0xff0b0d11));
+    namList.setColour (juce::ListBox::outlineColourId,    juce::Colour (0xff2e3440));
+    addAndMakeVisible (namList);
+
+    libCountLbl.setFont (juce::Font (11.0f, juce::Font::bold));
+    libCountLbl.setColour (juce::Label::textColourId, juce::Colour (0xff8a93a2));
+    addAndMakeVisible (libCountLbl);
+
+    // ---- Right Panel ----
+    activeNamLbl.setFont (juce::Font (15.5f, juce::Font::bold));
+    activeNamLbl.setColour (juce::Label::textColourId, juce::Colour (0xffff4757));
+    activeNamLbl.setJustificationType (juce::Justification::centredLeft);
+    addAndMakeVisible (activeNamLbl);
+
+    statusLbl.setFont (juce::Font (11.0f));
+    statusLbl.setColour (juce::Label::textColourId, juce::Colour (0xff8a93a2));
+    addAndMakeVisible (statusLbl);
+
+    srBadgeLbl.setFont (juce::Font (10.5f, juce::Font::bold));
+    srBadgeLbl.setJustificationType (juce::Justification::centred);
+    addAndMakeVisible (srBadgeLbl);
+
+    addAndMakeVisible (btnA);
+    addAndMakeVisible (btnB);
+    addAndMakeVisible (btnCopyAB);
+    btnA.onClick = [this] { processor.switchAB (false); updateABButtons(); refreshList(); };
+    btnB.onClick = [this] { processor.switchAB (true);  updateABButtons(); refreshList(); };
+    btnCopyAB.onClick = [this] { processor.copyActiveToOtherAB(); };
+
+    // Input / Gate sliders
+    setupHSlider (inputSlider, inputLbl, "INPUT",      " dB");
+    setupHSlider (ngSlider,    ngLbl,    "GATE (0=Off)");
+    addAndMakeVisible (autoNormBtn);
+
+    // Tone Stack ROTARY KNOBS
+    addAndMakeVisible (eqOnBtn);
+    setupKnob (bassKnob, bassLbl, "BASS",   " dB");
+    setupKnob (midKnob,  midLbl,  "MID",    " dB");
+    setupKnob (trebKnob, trebLbl, "TREBLE", " dB");
+    setupKnob (hpfKnob,  hpfLbl,  "HPF",    " Hz");
+    setupKnob (lpfKnob,  lpfLbl,  "LPF",    " Hz");
+
+    // Stereo / Doubler / Pan / Output
+    stereoBox.addItem ("MONO", 1);
+    stereoBox.addItem ("STEREO", 2);
+    addAndMakeVisible (stereoBox);
+    addAndMakeVisible (doublerBtn);
+    doublerBtn.onClick = [this]
+    {
+        if (doublerBtn.getToggleState())
+            stereoBox.setSelectedId (2, juce::sendNotificationSync);
+    };
+
+    setupHSlider (dblDelaySlider, dblDelayLbl, "DBL DELAY", " ms");
+    setupHSlider (panSlider,      panLbl,      "PAN",       " %");
+    setupHSlider (outputSlider,   outputLbl,   "OUTPUT",    " dB");
+
+    // Optional DI IR loader (OFF by default)
+    addAndMakeVisible (loadIrBtn);
+    addAndMakeVisible (clearIrBtn);
+    irStatusLbl.setFont (juce::Font (11.0f));
+    irStatusLbl.setColour (juce::Label::textColourId, juce::Colour (0xff9da6b5));
+    addAndMakeVisible (irStatusLbl);
+
+    loadIrBtn.onClick = [this]
+    {
+        fileChooser = std::make_unique<juce::FileChooser> ("Select Optional DI IR (.wav)", juce::File{}, "*.wav");
+        fileChooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                  [this] (const juce::FileChooser& fc)
+                                  {
+                                      auto f = fc.getResult();
+                                      if (f.existsAsFile()) { processor.loadIrFile (f); updateIrLabel(); }
+                                  });
+    };
+    clearIrBtn.onClick = [this] { processor.clearIr(); updateIrLabel(); };
+
+    // APVTS Attachments (14 parameters, exact 1:1 with PluginProcessor.cpp)
+    auto& a = processor.apvts;
+    inputAtt    = std::make_unique<SliderAtt> (a, "input",    inputSlider);
+    ngAtt       = std::make_unique<SliderAtt> (a, "ng",       ngSlider);
+    autoNormAtt = std::make_unique<ButtonAtt> (a, "autoNorm", autoNormBtn);
+    eqOnAtt     = std::make_unique<ButtonAtt> (a, "eqOn",     eqOnBtn);
+    bassAtt     = std::make_unique<SliderAtt> (a, "bass",     bassKnob);
+    midAtt      = std::make_unique<SliderAtt> (a, "mid",      midKnob);
+    trebAtt     = std::make_unique<SliderAtt> (a, "treble",   trebKnob);
+    hpfAtt      = std::make_unique<SliderAtt> (a, "hpf",      hpfKnob);
+    lpfAtt      = std::make_unique<SliderAtt> (a, "lpf",      lpfKnob);
+    stereoAtt   = std::make_unique<ComboAtt>  (a, "stereo",   stereoBox);
+    doublerAtt  = std::make_unique<ButtonAtt> (a, "doubler",  doublerBtn);
+    dblDelayAtt = std::make_unique<SliderAtt> (a, "dblDelay", dblDelaySlider);
+    panAtt      = std::make_unique<SliderAtt> (a, "pan",      panSlider);
+    outputAtt   = std::make_unique<SliderAtt> (a, "output",   outputSlider);
+
+    refreshFolderCombo (false);
+    refreshList();
+    updateABButtons();
+    updateIrLabel();
+    startTimerHz (24);
+}
+
+NAMPlayerAudioProcessorEditor::~NAMPlayerAudioProcessorEditor()
+{
+    setLookAndFeel (nullptr);
+}
+
+void NAMPlayerAudioProcessorEditor::setupHSlider (juce::Slider& s, juce::Label& l,
+                                                  const juce::String& text, const juce::String& suffix)
+{
+    s.setSliderStyle (juce::Slider::LinearHorizontal);
+    s.setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 20);
+    s.setTextValueSuffix (suffix);
+    s.setColour (juce::Slider::thumbColourId, juce::Colour (0xffff3b3f));
+    s.setColour (juce::Slider::trackColourId, juce::Colour (0xff2e3440));
+    s.setColour (juce::Slider::textBoxTextColourId, juce::Colour (0xffe5e9f0));
+    s.setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
+    addAndMakeVisible (s);
+
+    l.setText (text, juce::dontSendNotification);
+    l.setFont (juce::Font (10.5f, juce::Font::bold));
+    l.setJustificationType (juce::Justification::centredLeft);
+    l.setColour (juce::Label::textColourId, juce::Colour (0xffcfd6e0));
+    addAndMakeVisible (l);
+}
+
+void NAMPlayerAudioProcessorEditor::setupKnob (juce::Slider& s, juce::Label& l,
+                                               const juce::String& text, const juce::String& suffix)
+{
+    s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+    s.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 68, 18);
+    s.setTextValueSuffix (suffix);
+    s.setDoubleClickReturnValue (true, (text == "HPF" ? 40.0 : (text == "LPF" ? 14000.0 : 0.0)));
+    addAndMakeVisible (s);
+
+    l.setText (text, juce::dontSendNotification);
+    l.setFont (juce::Font (11.0f, juce::Font::bold));
+    l.setJustificationType (juce::Justification::centred);
+    l.setColour (juce::Label::textColourId, juce::Colour (0xffe5e9f0));
+    addAndMakeVisible (l);
+}
+
+// ---- Drag & Drop ----
+bool NAMPlayerAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArray&)
+{
+    return true;
+}
+
+void NAMPlayerAudioProcessorEditor::fileDragEnter (const juce::StringArray&, int, int)
+{
+    isDraggingFiles = true;
+    repaint();
+}
+
+void NAMPlayerAudioProcessorEditor::fileDragExit (const juce::StringArray&)
+{
+    isDraggingFiles = false;
+    repaint();
+}
+
+void NAMPlayerAudioProcessorEditor::filesDropped (const juce::StringArray& files, int, int)
+{
+    isDraggingFiles = false;
+    const juce::String targetFolder =
+        (currentFolderFilter.isNotEmpty() && currentFolderFilter != "__FAV__")
+            ? currentFolderFilter
+            : juce::String{};
+    const int added = processor.getLibrary().importPaths (files, targetFolder);
+    refreshFolderCombo (true);
+    refreshList();
+    if (added > 0)
+        statusLbl.setText ("Imported " + juce::String (added) + " file(s)", juce::dontSendNotification);
+    repaint();
+}
+
+// ---- ListBox ----
+int NAMPlayerAudioProcessorEditor::getNumRows()
+{
+    return static_cast<int> (visibleItems.size());
+}
+
+void NAMPlayerAudioProcessorEditor::paintListBoxItem (int row, juce::Graphics& g,
+                                                      int width, int height, bool selected)
+{
+    if (row < 0 || row >= static_cast<int> (visibleItems.size()))
+        return;
+
+    const auto& it = visibleItems[static_cast<size_t> (row)];
+    const bool isActive = (it.filePath == processor.getActiveNamPath());
+
+    if (isActive)
+        g.fillAll (juce::Colour (0xff3c1519));
+    else if (selected)
+        g.fillAll (juce::Colour (0xff20252f));
+    else if (row % 2 == 1)
+        g.fillAll (juce::Colour (0xff101319));
+
+    g.setFont (juce::Font (12.5f, isActive ? juce::Font::bold : juce::Font::plain));
+    g.setColour (isActive ? juce::Colour (0xffff4757) : juce::Colour (0xffe5e9f0));
+
+    juce::String prefix = it.favorite ? "* " : "  ";
+    g.drawText (prefix + it.name, 6, 0, width - 96, height, juce::Justification::centredLeft, true);
+
+    if (currentFolderFilter.isEmpty() || currentFolderFilter == "__FAV__")
+    {
+        g.setFont (juce::Font (10.0f, juce::Font::bold));
+        g.setColour (isActive ? juce::Colour (0xffff9aa2) : juce::Colour (0xff6a7382));
+        g.drawText (it.folder, width - 92, 0, 86, height, juce::Justification::centredRight, true);
+    }
+}
+
+void NAMPlayerAudioProcessorEditor::listBoxItemDoubleClicked (int row, const juce::MouseEvent&)
+{
+    loadRow (row);
+}
+
+void NAMPlayerAudioProcessorEditor::returnKeyPressed (int lastRowSelected)
+{
+    loadRow (lastRowSelected);
+}
+
+void NAMPlayerAudioProcessorEditor::loadRow (int row)
+{
+    if (row < 0 || row >= static_cast<int> (visibleItems.size()))
+        return;
+    const auto& it = visibleItems[static_cast<size_t> (row)];
+    processor.loadNamFile (juce::File (it.filePath));
+    activeNamLbl.setText (processor.getActiveNamName(), juce::dontSendNotification);
+    statusLbl.setText (processor.getStatusText(), juce::dontSendNotification);
+    namList.repaint();
+}
+
+void NAMPlayerAudioProcessorEditor::refreshFolderCombo (bool keepSelection)
+{
+    const juce::String prev = keepSelection ? currentFolderFilter : juce::String{};
+    folderBox.clear (juce::dontSendNotification);
+    folderBox.addItem ("All Folders", 1);
+    folderBox.addItem ("Favorites (*)", 2);
+
+    const auto folders = processor.getLibrary().getFolders();
+    int selectId = 1;
+    for (int i = 0; i < folders.size(); ++i)
+    {
+        folderBox.addItem (folders[i], i + 3);
+        if (prev == folders[i])
+            selectId = i + 3;
+    }
+    if (prev == "__FAV__")
+        selectId = 2;
+
+    folderBox.setSelectedId (selectId, juce::dontSendNotification);
+    if (selectId == 1) currentFolderFilter = "";
+    else if (selectId == 2) currentFolderFilter = "__FAV__";
+    else currentFolderFilter = folderBox.getText();
+}
+
+void NAMPlayerAudioProcessorEditor::refreshList()
+{
+    visibleItems = processor.getLibrary().getFiltered (currentFolderFilter, searchBox.getText());
+    namList.updateContent();
+    namList.repaint();
+    libCountLbl.setText (juce::String (static_cast<int> (visibleItems.size())) + " / "
+                         + juce::String (processor.getLibrary().getTotalCount()) + " NAMs",
+                         juce::dontSendNotification);
+}
+
+void NAMPlayerAudioProcessorEditor::updateABButtons()
+{
+    const bool b = processor.isSlotB();
+    btnA.setColour (juce::TextButton::buttonColourId, ! b ? juce::Colour (0xffc0392b) : juce::Colour (0xff1f242d));
+    btnA.setColour (juce::TextButton::textColourOffId, juce::Colour (0xffe5e9f0));
+    btnB.setColour (juce::TextButton::buttonColourId,   b ? juce::Colour (0xffc0392b) : juce::Colour (0xff1f242d));
+    btnB.setColour (juce::TextButton::textColourOffId, juce::Colour (0xffe5e9f0));
+    activeNamLbl.setText (processor.getActiveNamName(), juce::dontSendNotification);
+}
+
+void NAMPlayerAudioProcessorEditor::updateIrLabel()
+{
+    irStatusLbl.setText (processor.getIrName(), juce::dontSendNotification);
+}
+
+void NAMPlayerAudioProcessorEditor::timerCallback()
+{
+    const float i = processor.meterIn.load();
+    const float l = processor.meterOutL.load();
+    const float r = processor.meterOutR.load();
+    dispIn   = std::max (i, dispIn   * 0.80f);
+    dispOutL = std::max (l, dispOutL * 0.80f);
+    dispOutR = std::max (r, dispOutR * 0.80f);
+
+    const double sr = processor.getCurrentSampleRate();
+    const bool is48k = (std::abs (sr - 48000.0) < 10.0);
+    srBadgeLbl.setText (juce::String (sr * 0.001, 1) + " kHz", juce::dontSendNotification);
+    srBadgeLbl.setColour (juce::Label::backgroundColourId, is48k ? juce::Colour (0xff1d2b22) : juce::Colour (0xff4d1f1f));
+    srBadgeLbl.setColour (juce::Label::textColourId, is48k ? juce::Colour (0xff58d68d) : juce::Colour (0xffff6b6b));
+
+    activeNamLbl.setText (processor.getActiveNamName(), juce::dontSendNotification);
+    statusLbl.setText (processor.getStatusText(), juce::dontSendNotification);
+    repaint (450, 0, 530, 54);
+}
+
+void NAMPlayerAudioProcessorEditor::paint (juce::Graphics& g)
+{
+    // Deep obsidian brushed metal background
+    juce::ColourGradient bg (juce::Colour (0xff111318), 0.0f, 0.0f,
+                             juce::Colour (0xff090b0e), 0.0f, static_cast<float> (getHeight()), false);
+    g.setGradientFill (bg);
+    g.fillAll();
+
+    // Top bar with crimson accent stripe
+    g.setColour (juce::Colour (0xff161920));
+    g.fillRect (0, 0, getWidth(), 54);
+    g.setColour (juce::Colour (0xffc0392b));
+    g.fillRect (0, 52, getWidth(), 2);
+
+    g.setColour (juce::Colour (0xffe5e9f0));
+    g.setFont (juce::Font (23.0f, juce::Font::bold));
+    g.drawText ("NAM", 16, 10, 62, 30, juce::Justification::centredLeft);
+    g.setColour (juce::Colour (0xffff3b3f));
+    g.drawText ("PLAYER", 70, 10, 110, 30, juce::Justification::centredLeft);
+
+    // Live meters (steel / crimson)
+    auto drawMeter = [&] (int x, const char* lbl, float val)
+    {
+        g.setColour (juce::Colour (0xffb8c0cc));
+        g.setFont (juce::Font (9.5f, juce::Font::bold));
+        g.drawText (lbl, x, 8, 90, 12, juce::Justification::centredLeft);
+        g.setColour (juce::Colour (0xff090b0e));
+        g.fillRoundedRectangle (static_cast<float> (x), 22.0f, 108.0f, 12.0f, 2.0f);
+        g.setColour (juce::Colour (0xff262b34));
+        g.drawRoundedRectangle (static_cast<float> (x), 22.0f, 108.0f, 12.0f, 2.0f, 1.0f);
+        const float w = juce::jlimit (0.0f, 1.0f, val) * 108.0f;
+        g.setColour (val > 0.90f ? juce::Colour (0xffff2e43) : (val > 0.6f ? juce::Colour (0xffd63031) : juce::Colour (0xff58d68d)));
+        g.fillRoundedRectangle (static_cast<float> (x), 22.0f, w, 12.0f, 2.0f);
+    };
+    drawMeter (560, "IN",    dispIn);
+    drawMeter (684, "OUT L", dispOutL);
+    drawMeter (808, "OUT R", dispOutR);
+
+    const bool gateOpen = processor.meterGateOpen.load();
+    g.setColour (gateOpen ? juce::Colour (0xffff3b3f) : juce::Colour (0xff3a3f4b));
+    g.fillEllipse (934.0f, 21.0f, 14.0f, 14.0f);
+    g.setColour (juce::Colour (0xffb8c0cc));
+    g.setFont (juce::Font (9.0f, juce::Font::bold));
+    g.drawText ("GATE", 922, 36, 38, 12, juce::Justification::centred);
+
+    // Metallic bevel panels
+    auto panel = [&] (int x, int y, int w, int h, const char* title)
+    {
+        juce::ColourGradient pg (juce::Colour (0xff181b23), static_cast<float> (x), static_cast<float> (y),
+                                 juce::Colour (0xff11141a), static_cast<float> (x), static_cast<float> (y + h), false);
+        g.setGradientFill (pg);
+        g.fillRoundedRectangle (static_cast<float> (x), static_cast<float> (y),
+                                static_cast<float> (w), static_cast<float> (h), 5.0f);
+        g.setColour (juce::Colour (0xff2e3440));
+        g.drawRoundedRectangle (static_cast<float> (x), static_cast<float> (y),
+                                static_cast<float> (w), static_cast<float> (h), 5.0f, 1.0f);
+        g.setColour (juce::Colour (0xffc0392b));
+        g.fillRect (x + 1, y + 1, 3, 18);
+        g.setColour (juce::Colour (0xffe5e9f0));
+        g.setFont (juce::Font (10.5f, juce::Font::bold));
+        g.drawText (title, x + 12, y + 5, w - 24, 14, juce::Justification::centredLeft);
+    };
+
+    panel (12,  64,  420, 582, "LIBRARY");
+    panel (444, 64,  524, 86,  "ACTIVE PROFILE");
+    panel (444, 160, 524, 102, "INPUT / NOISE GATE");
+    panel (444, 272, 524, 198, "TONE STACK");
+    panel (444, 480, 524, 100, "STEREO / DOUBLER / OUTPUT");
+    panel (444, 590, 524, 56,  "OPTIONAL DI IR");
+}
+
+void NAMPlayerAudioProcessorEditor::paintOverChildren (juce::Graphics& g)
+{
+    if (! isDraggingFiles)
+        return;
+
+    g.fillAll (juce::Colour (0xbb090b0e));
+    g.setColour (juce::Colour (0xffff3b3f));
+    g.drawRoundedRectangle (16.0f, 16.0f, static_cast<float> (getWidth() - 32),
+                            static_cast<float> (getHeight() - 32), 10.0f, 3.0f);
+    g.setFont (juce::Font (24.0f, juce::Font::bold));
+    g.drawText ("DROP .NAM FILES", getLocalBounds(), juce::Justification::centred);
+}
+
+void NAMPlayerAudioProcessorEditor::resized()
+{
+    srBadgeLbl.setBounds (466, 16, 76, 22);
+
+    // ---- Left Panel: Library ----
+    folderBox.setBounds (24, 90, 304, 26);
+    importBtn.setBounds (334, 90, 86, 26);
+
+    searchBox.setBounds (24, 124, 294, 26);
+    favBtn.setBounds    (324, 124, 46, 26);
+    delBtn.setBounds    (374, 124, 46, 26);
+
+    namList.setBounds     (24, 158, 396, 456);
+    libCountLbl.setBounds (24, 620, 396, 18);
+
+    // ---- Right Panel ----
+    activeNamLbl.setBounds (458, 86, 356, 26);
+    btnA.setBounds         (820, 86, 40,  26);
+    btnB.setBounds         (864, 86, 40,  26);
+    btnCopyAB.setBounds    (908, 86, 48,  26);
+    statusLbl.setBounds    (458, 118, 496, 20);
+
+    auto row = [] (juce::Slider& s, juce::Label& l, int x, int y, int w)
+    {
+        l.setBounds (x, y, w, 14);
+        s.setBounds (x, y + 14, w, 24);
+    };
+
+    row (inputSlider, inputLbl, 458, 184, 240);
+    row (ngSlider,    ngLbl,    714, 184, 240);
+    autoNormBtn.setBounds (458, 232, 160, 22);
+
+    // ---- Tone Stack: 5 Metal Rotary Knobs ----
+    eqOnBtn.setBounds (884, 277, 72, 20);
+    const int kXs[5] = { 456, 558, 660, 762, 864 };
+    juce::Slider* knobs[5] = { &bassKnob, &midKnob, &trebKnob, &hpfKnob, &lpfKnob };
+    juce::Label*  kLbls[5] = { &bassLbl,  &midLbl,  &trebLbl,  &hpfLbl,  &lpfLbl };
+    for (int i = 0; i < 5; ++i)
+    {
+        kLbls[i]->setBounds (kXs[i], 312, 92, 16);
+        knobs[i]->setBounds (kXs[i], 332, 92, 116);
+    }
+
+    // ---- Stereo / Doubler / Pan / Output ----
+    stereoBox.setBounds  (458, 506, 94, 24);
+    doublerBtn.setBounds (560, 506, 86, 24);
+    row (dblDelaySlider, dblDelayLbl, 654, 498, 300);
+    row (panSlider,      panLbl,      458, 536, 240);
+    row (outputSlider,   outputLbl,   714, 536, 240);
+
+    // ---- Optional DI IR ----
+    loadIrBtn.setBounds   (458, 612, 118, 24);
+    clearIrBtn.setBounds  (582, 612, 56,  24);
+    irStatusLbl.setBounds (646, 612, 310, 24);
+}
+
+#pragma once
+
+#include <JuceHeader.h>
+#include "PluginProcessor.h"
+
+class MetalLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    MetalLookAndFeel()
+    {
+        setColour (juce::Slider::textBoxTextColourId,       juce::Colour (0xffe5e9f0));
+        setColour (juce::Slider::textBoxBackgroundColourId, juce::Colour (0xff0c0e12));
+        setColour (juce::Slider::textBoxOutlineColourId,    juce::Colour (0xff2c313c));
+        setColour (juce::ComboBox::backgroundColourId,      juce::Colour (0xff0f1217));
+        setColour (juce::ComboBox::outlineColourId,         juce::Colour (0xff343a46));
+        setColour (juce::ComboBox::textColourId,            juce::Colour (0xffe5e9f0));
+        setColour (juce::PopupMenu::backgroundColourId,     juce::Colour (0xff12151b));
+        setColour (juce::PopupMenu::highlightedBackgroundColourId, juce::Colour (0xff8c1d24));
+        setColour (juce::TextButton::buttonColourId,        juce::Colour (0xff1f242d));
+        setColour (juce::TextButton::textColourOffId,       juce::Colour (0xffe5e9f0));
+        setColour (juce::ToggleButton::tickColourId,        juce::Colour (0xffff3b3f));
+        setColour (juce::ToggleButton::textColourId,        juce::Colour (0xffe5e9f0));
+    }
+
+    void drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height,
+                           float sliderPos, const float rotaryStartAngle,
+                           const float rotaryEndAngle, juce::Slider&) override
+    {
+        const float radius = static_cast<float> (juce::jmin (width, height)) * 0.42f;
+        const float cx = static_cast<float> (x) + static_cast<float> (width) * 0.5f;
+        const float cy = static_cast<float> (y) + static_cast<float> (height) * 0.5f;
+        const float angle = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
+
+        // Outer recessed track arc
+        juce::Path bgArc;
+        bgArc.addCentredArc (cx, cy, radius + 5.0f, radius + 5.0f, 0.0f,
+                             rotaryStartAngle, rotaryEndAngle, true);
+        g.setColour (juce::Colour (0xff262b35));
+        g.strokePath (bgArc, juce::PathStrokeType (3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+        // Glowing crimson value arc
+        if (sliderPos > 0.001f)
+        {
+            juce::Path valArc;
+            valArc.addCentredArc (cx, cy, radius + 5.0f, radius + 5.0f, 0.0f,
+                                  rotaryStartAngle, angle, true);
+            g.setColour (juce::Colour (0x44ff3b3f));
+            g.strokePath (valArc, juce::PathStrokeType (7.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.setColour (juce::Colour (0xffff3b3f));
+            g.strokePath (valArc, juce::PathStrokeType (3.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+
+        // Brushed gunmetal knob body
+        juce::ColourGradient bodyGrad (juce::Colour (0xff3a404c), cx - radius * 0.4f, cy - radius * 0.5f,
+                                       juce::Colour (0xff12151a), cx + radius * 0.5f, cy + radius * 0.6f, true);
+        g.setGradientFill (bodyGrad);
+        g.fillEllipse (cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
+
+        // Metallic rim border
+        g.setColour (juce::Colour (0xff525967));
+        g.drawEllipse (cx - radius, cy - radius, radius * 2.0f, radius * 2.0f, 1.4f);
+
+        // Inner dark cap
+        const float ir = radius * 0.72f;
+        g.setColour (juce::Colour (0xff161920));
+        g.fillEllipse (cx - ir, cy - ir, ir * 2.0f, ir * 2.0f);
+        g.setColour (juce::Colour (0xff2c323d));
+        g.drawEllipse (cx - ir, cy - ir, ir * 2.0f, ir * 2.0f, 1.0f);
+
+        // Crisp crimson/silver pointer needle
+        juce::Path pointer;
+        const float pLen = radius * 0.85f;
+        const float pW = 2.8f;
+        pointer.addRoundedRectangle (-pW * 0.5f, -pLen, pW, radius * 0.42f, 1.2f);
+        pointer.applyTransform (juce::AffineTransform::rotation (angle).translated (cx, cy));
+        g.setColour (juce::Colour (0xffff4757));
+        g.fillPath (pointer);
+    }
+};
+
+class NAMPlayerAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                      public juce::FileDragAndDropTarget,
+                                      private juce::ListBoxModel,
+                                      private juce::Timer
+{
+public:
+    explicit NAMPlayerAudioProcessorEditor (NAMPlayerAudioProcessor&);
+    ~NAMPlayerAudioProcessorEditor() override;
+
+    void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;
+    void resized() override;
+
+    // FileDragAndDropTarget
+    bool isInterestedInFileDrag (const juce::StringArray& files) override;
+    void fileDragEnter (const juce::StringArray&, int, int) override;
+    void fileDragExit (const juce::StringArray&) override;
+    void filesDropped (const juce::StringArray& files, int, int) override;
+
+private:
+    int getNumRows() override;
+    void paintListBoxItem (int rowNumber, juce::Graphics& g, int width, int height, bool rowIsSelected) override;
+    void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override;
+    void returnKeyPressed (int lastRowSelected) override;
+
+    void timerCallback() override;
+    void setupHSlider (juce::Slider& s, juce::Label& l, const juce::String& text, const juce::String& suffix = "");
+    void setupKnob (juce::Slider& s, juce::Label& l, const juce::String& text, const juce::String& suffix = "");
+    void refreshFolderCombo (bool keepSelection = true);
+    void refreshList();
+    void loadRow (int row);
+    void updateABButtons();
+    void updateIrLabel();
+
+    MetalLookAndFeel metalLnf;
+    NAMPlayerAudioProcessor& processor;
+
+    bool isDraggingFiles = false;
+
+    // Left: Library Browser
+    juce::ComboBox folderBox;
+    juce::TextButton importBtn { "+ IMPORT" };
+    juce::TextEditor searchBox;
+    juce::TextButton favBtn { "STAR" };
+    juce::TextButton delBtn { "DEL" };
+    juce::ListBox namList;
+    juce::Label libCountLbl;
+
+    std::vector<NamLibraryItem> visibleItems;
+    juce::String currentFolderFilter;
+
+    // Right: Controls
+    juce::Label activeNamLbl;
+    juce::Label statusLbl;
+    juce::Label srBadgeLbl;
+
+    juce::TextButton btnA { "A" }, btnB { "B" }, btnCopyAB { "COPY" };
+
+    // Input / Gate sliders
+    juce::Slider inputSlider, ngSlider;
+    juce::Label  inputLbl,    ngLbl;
+    juce::ToggleButton autoNormBtn { "AUTO-NORM" };
+
+    // Tone Stack KNOBS (Bass / Mid / Treble / HPF / LPF)
+    juce::ToggleButton eqOnBtn { "EQ ON" };
+    juce::Slider bassKnob, midKnob, trebKnob, hpfKnob, lpfKnob;
+    juce::Label  bassLbl,  midLbl,  trebLbl,  hpfLbl,  lpfLbl;
+
+    // Doubler / Pan / Output sliders
+    juce::ComboBox stereoBox;
+    juce::ToggleButton doublerBtn { "DOUBLER" };
+    juce::Slider dblDelaySlider, panSlider, outputSlider;
+    juce::Label  dblDelayLbl,    panLbl,    outputLbl;
+
+    // Optional DI IR slot (OFF by default)
+    juce::TextButton loadIrBtn { "LOAD IR (.WAV)" };
+    juce::TextButton clearIrBtn { "CLEAR" };
+    juce::Label irStatusLbl;
+
+    // APVTS attachments
+    using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ButtonAtt = juce::AudioProcessorValueTreeState::ButtonAttachment;
+    using ComboAtt  = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+
+    std::unique_ptr<SliderAtt> inputAtt, ngAtt, bassAtt, midAtt, trebAtt;
+    std::unique_ptr<SliderAtt> hpfAtt, lpfAtt, dblDelayAtt, panAtt, outputAtt;
+    std::unique_ptr<ButtonAtt> autoNormAtt, eqOnAtt, doublerAtt;
+    std::unique_ptr<ComboAtt>  stereoAtt;
+
+    std::unique_ptr<juce::FileChooser> fileChooser;
+
+    float dispIn = 0.0f, dispOutL = 0.0f, dispOutR = 0.0f;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NAMPlayerAudioProcessorEditor)
+};
+
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+NAMPlayerAudioProcessor::NAMPlayerAudioProcessor()
+    : AudioProcessor (BusesProperties()
+                        .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "PARAMETERS", createParameterLayout())
+{
+    saveCurrentToSlot (slotA);
+    saveCurrentToSlot (slotB);
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout NAMPlayerAudioProcessor::createParameterLayout()
+{
+    std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
+
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("input",    "Input (dB)",     juce::NormalisableRange<float> (-18.0f, 18.0f, 0.1f), 0.0f));
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("ng",       "Noise Gate",     juce::NormalisableRange<float> (0.0f, 100.0f, 1.0f), 0.0f));
+    p.push_back (std::make_unique<juce::AudioParameterBool>  ("autoNorm", "Auto-Norm",      true));
+
+    p.push_back (std::make_unique<juce::AudioParameterBool>  ("eqOn",     "EQ On",          true));
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("bass",     "Bass (dB)",      juce::NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f));
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("mid",      "Mid (dB)",       juce::NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f));
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("treble",   "Treble (dB)",    juce::NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f));
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("hpf",      "HPF (Hz)",       juce::NormalisableRange<float> (40.0f, 180.0f, 1.0f), 40.0f));
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("lpf",      "LPF (Hz)",       juce::NormalisableRange<float> (4500.0f, 14000.0f, 50.0f), 14000.0f));
+
+    p.push_back (std::make_unique<juce::AudioParameterChoice>("stereo",   "Output Mode",    juce::StringArray { "Mono", "Stereo" }, 1));
+    p.push_back (std::make_unique<juce::AudioParameterBool>  ("doubler",  "Doubler",        false));
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("dblDelay", "Doubler (ms)",   juce::NormalisableRange<float> (8.0f, 32.0f, 0.5f), 18.0f));
+
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("pan",      "Pan (%)",        juce::NormalisableRange<float> (-100.0f, 100.0f, 1.0f), 0.0f));
+    p.push_back (std::make_unique<juce::AudioParameterFloat> ("output",   "Output (dB)",    juce::NormalisableRange<float> (-24.0f, 18.0f, 0.5f), 0.0f));
+
+    return { p.begin(), p.end() };
+}
+
+bool NAMPlayerAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    const auto outSet = layouts.getMainOutputChannelSet();
+    return (outSet == juce::AudioChannelSet::mono() || outSet == juce::AudioChannelSet::stereo());
+}
+
+float NAMPlayerAudioProcessor::computeLoudnessMakeupLin (const juce::String& jsonText, double targetDb) noexcept
+{
+    try
+    {
+        const auto parsed = juce::JSON::parse (jsonText);
+        if (auto* root = parsed.getDynamicObject())
+        {
+            const auto metaVar = root->getProperty ("metadata");
+            if (auto* meta = metaVar.getDynamicObject())
+            {
+                if (meta->hasProperty ("loudness"))
+                {
+                    const double loudDb = static_cast<double> (meta->getProperty ("loudness"));
+                    const double deltaDb = juce::jlimit (-14.0, 24.0, targetDb - loudDb);
+                    return static_cast<float> (std::pow (10.0, deltaDb / 20.0));
+                }
+            }
+        }
+    }
+    catch (...) {}
+    return 1.0f;
+}
+
+bool NAMPlayerAudioProcessor::loadNamFile (const juce::File& file)
+{
+    if (! file.existsAsFile())
+    {
+        statusText = "ERR: File not found";
+        return false;
+    }
+
+    std::unique_ptr<nam::DSP> loaded;
+    float makeup = 1.0f;
+
+    try
+    {
+        makeup = computeLoudnessMakeupLin (file.loadFileAsString(), -14.0);
+
+       #if JUCE_WINDOWS
+        const std::filesystem::path namPath (file.getFullPathName().toWideCharPointer());
+       #else
+        const std::filesystem::path namPath (file.getFullPathName().toRawUTF8());
+       #endif
+
+        loaded = nam::get_dsp (namPath);
+        if (loaded == nullptr)
+        {
+            statusText = "ERR: get_dsp returned null";
+            return false;
+        }
+
+        loaded->Reset (currentSR, currentBlockSize);
+        loaded->prewarm();
+    }
+    catch (const std::exception& e)
+    {
+        statusText = juce::String ("ERR: ") + e.what();
+        return false;
+    }
+    catch (...)
+    {
+        statusText = "ERR: Failed to load NAM file";
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock (modelMutex);
+        activeModel = std::move (loaded);
+        modelMakeupLin = makeup;
+    }
+
+    activeNamPath = file.getFullPathName();
+    activeNamName = file.getFileNameWithoutExtension();
+    statusText = "Loaded: " + activeNamName;
+    return true;
+}
+
+void NAMPlayerAudioProcessor::clearNam()
+{
+    std::lock_guard<std::mutex> lock (modelMutex);
+    activeModel.reset();
+    modelMakeupLin = 1.0f;
+    activeNamPath.clear();
+    activeNamName = "None";
+    statusText = "Bypass";
+}
+
+void NAMPlayerAudioProcessor::loadIrFile (const juce::File& file)
+{
+    if (! file.existsAsFile()) return;
+    irConv.loadImpulseResponse (file,
+                                juce::dsp::Convolution::Stereo::no,
+                                juce::dsp::Convolution::Trim::yes,
+                                0,
+                                juce::dsp::Convolution::Normalise::yes);
+    irPath = file.getFullPathName();
+    irName = file.getFileName();
+    irLoaded.store (true);
+}
+
+void NAMPlayerAudioProcessor::clearIr()
+{
+    irLoaded.store (false);
+    irPath.clear();
+    irName = "Off (Amp+Cab)";
+}
+
+void NAMPlayerAudioProcessor::saveCurrentToSlot (ABState& slot)
+{
+    slot.namPath = activeNamPath;
+    auto state = apvts.copyState();
+    slot.paramsXml = state.createXml();
+}
+
+void NAMPlayerAudioProcessor::restoreFromSlot (const ABState& slot)
+{
+    if (slot.paramsXml != nullptr)
+        apvts.replaceState (juce::ValueTree::fromXml (*slot.paramsXml));
+
+    if (slot.namPath.isNotEmpty() && juce::File (slot.namPath).existsAsFile())
+        loadNamFile (juce::File (slot.namPath));
+    else if (slot.namPath.isEmpty())
+        clearNam();
+}
+
+void NAMPlayerAudioProcessor::switchAB (bool toB)
+{
+    if (toB == slotBActive)
+        return;
+
+    saveCurrentToSlot (slotBActive ? slotB : slotA);
+    slotBActive = toB;
+    restoreFromSlot (slotBActive ? slotB : slotA);
+}
+
+void NAMPlayerAudioProcessor::copyActiveToOtherAB()
+{
+    saveCurrentToSlot (slotBActive ? slotA : slotB);
+    statusText = slotBActive ? "Copied B -> A" : "Copied A -> B";
+}
+
+void NAMPlayerAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    currentSR = std::max (44100.0, sampleRate);
+    currentBlockSize = std::max (64, samplesPerBlock);
+
+    scratchIn.assign  (static_cast<size_t> (currentBlockSize), static_cast<NAM_SAMPLE> (0));
+    scratchOut.assign (static_cast<size_t> (currentBlockSize), static_cast<NAM_SAMPLE> (0));
+
+    {
+        std::lock_guard<std::mutex> lock (modelMutex);
+        if (activeModel != nullptr)
+        {
+            activeModel->Reset (currentSR, currentBlockSize);
+            activeModel->prewarm();
+        }
+    }
+
+    juce::dsp::ProcessSpec monoSpec;
+    monoSpec.sampleRate = currentSR;
+    monoSpec.maximumBlockSize = static_cast<juce::uint32> (currentBlockSize);
+    monoSpec.numChannels = 1;
+    irConv.prepare (monoSpec);
+
+    bassFilt.reset(); midFilt.reset(); trebFilt.reset();
+    hpfL.reset(); hpfR.reset(); lpfL.reset(); lpfR.reset();
+
+    // Complementary stereo tilt EQ for huge, unmistakable Doubler width
+    dblTiltL.reset();
+    dblTiltR.reset();
+    dblTiltL.setHighShelf (2400.0, 0.707, -1.6, currentSR);
+    dblTiltR.setHighShelf (2400.0, 0.707,  1.8, currentSR);
+
+    dblBuf.assign (std::max (512, static_cast<int> (0.060 * currentSR)), 0.0f);
+    dblPos = 0;
+
+    dcR = static_cast<float> (std::exp (-2.0 * juce::MathConstants<double>::pi * 12.0 / currentSR));
+    dcX1L = dcY1L = dcX1R = dcY1R = 0.0f;
+
+    ngRmsSq = 0.0f; ngGain = 1.0f; ngHoldCnt = 0; ngIsOpen = true;
+    smIn = juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("input")->load());
+    smOut = juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load());
+    smBass = apvts.getRawParameterValue ("bass")->load();
+    smMid  = apvts.getRawParameterValue ("mid")->load();
+    smTreb = apvts.getRawParameterValue ("treble")->load();
+    smHpf  = apvts.getRawParameterValue ("hpf")->load();
+    smLpf  = apvts.getRawParameterValue ("lpf")->load();
+}
+
+void NAMPlayerAudioProcessor::releaseResources()
+{
+    irConv.reset();
+}
+
+void NAMPlayerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+    const int numSamples = buffer.getNumSamples();
+    const int numInCh = getTotalNumInputChannels();
+    const int numOutCh = getTotalNumOutputChannels();
+    if (numSamples <= 0 || numOutCh <= 0) return;
+
+    const float tgtInLin  = juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("input")->load());
+    const float ngKnob    = apvts.getRawParameterValue ("ng")->load();
+    const bool  autoNorm  = apvts.getRawParameterValue ("autoNorm")->load() > 0.5f;
+
+    const bool  eqOn      = apvts.getRawParameterValue ("eqOn")->load() > 0.5f;
+    const float tgtBass   = apvts.getRawParameterValue ("bass")->load();
+    const float tgtMid    = apvts.getRawParameterValue ("mid")->load();
+    const float tgtTreb   = apvts.getRawParameterValue ("treble")->load();
+    const float tgtHpf    = apvts.getRawParameterValue ("hpf")->load();
+    const float tgtLpf    = apvts.getRawParameterValue ("lpf")->load();
+
+    const bool  isStereo  = apvts.getRawParameterValue ("stereo")->load() > 0.5f;
+    const bool  isDoubler = apvts.getRawParameterValue ("doubler")->load() > 0.5f;
+    const float dblMs     = apvts.getRawParameterValue ("dblDelay")->load();
+
+    const float panNorm   = apvts.getRawParameterValue ("pan")->load() * 0.01f;
+    const float tgtOutLin = juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load());
+
+    // Smooth EQ parameters per block to avoid zipper noise while staying super responsive
+    smBass += 0.35f * (tgtBass - smBass);
+    smMid  += 0.35f * (tgtMid  - smMid);
+    smTreb += 0.35f * (tgtTreb - smTreb);
+    smHpf  += 0.35f * (tgtHpf  - smHpf);
+    smLpf  += 0.35f * (tgtLpf  - smLpf);
+
+    // Musical, high-responsiveness guitar Tone Stack
+    bassFilt.setLowShelf  (105.0,  0.707, smBass, currentSR);
+    midFilt.setPeak       (800.0,  0.900, smMid,  currentSR);
+    trebFilt.setHighShelf (3200.0, 0.707, smTreb, currentSR);
+
+    hpfL.setHighPass (smHpf, 0.707, currentSR);
+    hpfR.setHighPass (smHpf, 0.707, currentSR);
+    lpfL.setLowPass  (smLpf, 0.707, currentSR);
+    lpfR.setLowPass  (smLpf, 0.707, currentSR);
+
+    if (static_cast<int> (scratchIn.size()) < numSamples)
+    {
+        scratchIn.resize  (static_cast<size_t> (numSamples), static_cast<NAM_SAMPLE> (0));
+        scratchOut.resize (static_cast<size_t> (numSamples), static_cast<NAM_SAMPLE> (0));
+    }
+
+    const float* inL = (numInCh >= 1) ? buffer.getReadPointer (0) : nullptr;
+    const float* inR = (numInCh >= 2) ? buffer.getReadPointer (1) : nullptr;
+
+    // ---- Ultra-Smooth Studio RMS Noise Gate (Soft-Floor + 8 dB Hysteresis + 90 ms Hold) ----
+    // 0 = completely OFF; 1..100 maps smoothly from -96 dB to -28 dB so 14 is gentle (-86.5 dB)!
+    float peakIn = 0.0f;
+    const bool  ngActive      = (ngKnob > 0.5f);
+    const float openThreshDb  = -96.0f + ngKnob * 0.68f;        // 14 -> -86.5 dB, 50 -> -62 dB, 100 -> -28 dB
+    const float closeThreshDb = openThreshDb - 8.0f;            // 8 dB hysteresis eliminates chattering
+    const float openSq        = juce::Decibels::decibelsToGain (openThreshDb);
+    const float closeSq       = juce::Decibels::decibelsToGain (closeThreshDb);
+    const float openPow       = openSq * openSq;
+    const float closePow      = closeSq * closeSq;
+    const float gateFloorLin  = 0.004f;                         // -48 dB soft floor (no abrupt digital click/cut)
+
+    const float rmsAtt    = std::exp (-1.0f / static_cast<float> (0.0040 * currentSR)); // 4 ms RMS attack
+    const float rmsRel    = std::exp (-1.0f / static_cast<float> (0.0450 * currentSR)); // 45 ms RMS release
+    const float gainAtt   = std::exp (-1.0f / static_cast<float> (0.0020 * currentSR)); // 2 ms open
+    const float gainRel   = std::exp (-1.0f / static_cast<float> (0.2200 * currentSR)); // 220 ms natural decay
+    const int   ngHoldLen = static_cast<int> (0.090 * currentSR);                       // 90 ms hold
+
+    for (int n = 0; n < numSamples; ++n)
+    {
+        smIn += 0.01f * (tgtInLin - smIn);
+
+        const float l = inL ? inL[n] : 0.0f;
+        const float r = inR ? inR[n] : 0.0f;
+        float x = ((std::abs (l) >= std::abs (r)) ? l : r) * smIn;
+        const float absX = std::abs (x);
+        if (absX > peakIn) peakIn = absX;
+
+        if (ngActive)
+        {
+            const float x2 = x * x;
+            if (x2 > ngRmsSq) ngRmsSq = rmsAtt * ngRmsSq + (1.0f - rmsAtt) * x2;
+            else              ngRmsSq = rmsRel * ngRmsSq + (1.0f - rmsRel) * x2;
+
+            if (ngRmsSq >= openPow)
+            {
+                ngIsOpen = true;
+                ngHoldCnt = ngHoldLen;
+            }
+            else if (ngIsOpen)
+            {
+                if (ngRmsSq >= closePow)
+                    ngHoldCnt = ngHoldLen;
+                else if (ngHoldCnt > 0)
+                    --ngHoldCnt;
+                else
+                    ngIsOpen = false;
+            }
+
+            const float target = ngIsOpen ? 1.0f : gateFloorLin;
+            if (target > ngGain) ngGain = gainAtt * ngGain + (1.0f - gainAtt) * target;
+            else                 ngGain = gainRel * ngGain + (1.0f - gainRel) * target;
+
+            x *= ngGain;
+        }
+        else
+        {
+            ngRmsSq = 0.0f; ngGain = 1.0f; ngHoldCnt = 0; ngIsOpen = true;
+        }
+
+        scratchIn[static_cast<size_t> (n)] = static_cast<NAM_SAMPLE> (x);
+    }
+
+    meterIn.store (peakIn);
+    meterGateOpen.store (ngIsOpen);
+
+    // ---- NAM Processing ----
+    bool hasModel = false;
+    float makeup = 1.0f;
+    {
+        std::unique_lock<std::mutex> lock (modelMutex, std::try_to_lock);
+        if (lock.owns_lock() && activeModel != nullptr)
+        {
+            NAM_SAMPLE* inPtrs[1]  = { scratchIn.data() };
+            NAM_SAMPLE* outPtrs[1] = { scratchOut.data() };
+            activeModel->process (inPtrs, outPtrs, numSamples);
+            makeup = autoNorm ? modelMakeupLin : 1.0f;
+            hasModel = true;
+        }
+    }
+
+    // ---- Tone Stack (Bass / Mid / Treble) ----
+    juce::AudioBuffer<float> work (1, numSamples);
+    float* wm = work.getWritePointer (0);
+
+    for (int n = 0; n < numSamples; ++n)
+    {
+        float y = hasModel
+                ? static_cast<float> (scratchOut[static_cast<size_t> (n)]) * makeup
+                : static_cast<float> (scratchIn[static_cast<size_t> (n)]);
+
+        if (eqOn)
+        {
+            y = bassFilt.process (y);
+            y = midFilt.process (y);
+            y = trebFilt.process (y);
+        }
+        wm[n] = y;
+    }
+
+    // ---- Optional Single External IR (only if user loaded a DI head IR) ----
+    if (irLoaded.load())
+    {
+        juce::dsp::AudioBlock<float> blk (&wm, 1, static_cast<size_t> (numSamples));
+        juce::dsp::ProcessContextReplacing<float> ctx (blk);
+        irConv.process (ctx);
+    }
+
+    // ---- Stereo Doubler (ALWAYS active when Doubler is checked!) + HPF/LPF + Pan + Output ----
+    float* outL = buffer.getWritePointer (0);
+    float* outR = (numOutCh >= 2) ? buffer.getWritePointer (1) : nullptr;
+    float peakL = 0.0f, peakR = 0.0f;
+
+    const double dblLfoInc    = (2.0 * juce::MathConstants<double>::pi * 0.45) / currentSR;
+    const float  dblBaseSamps = (dblMs * 0.001f) * static_cast<float> (currentSR);
+    const size_t dblLen       = dblBuf.size();
+
+    const float panAngle = (panNorm + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
+    const float panGainL = std::cos (panAngle) * 1.41421356f;
+    const float panGainR = std::sin (panAngle) * 1.41421356f;
+
+    const bool doHpf = (smHpf > 41.0f);
+    const bool doLpf = (smLpf < 13950.0f);
+
+    for (int n = 0; n < numSamples; ++n)
+    {
+        smOut += 0.008f * (tgtOutLin - smOut);
+        const float y = wm[n];
+
+        dblBuf[dblPos] = y;
+        dblLfoPhase += dblLfoInc;
+        if (dblLfoPhase >= 2.0 * juce::MathConstants<double>::pi)
+            dblLfoPhase -= 2.0 * juce::MathConstants<double>::pi;
+
+        float sL = y;
+        float sR = y;
+
+        // Doubler always creates real L/R width (even if user forgot to switch MONO -> STEREO)
+        if (isDoubler && dblLen > 32)
+        {
+            const float modS = static_cast<float> (std::sin (dblLfoPhase)) * (0.00065f * static_cast<float> (currentSR));
+            const float rd = juce::jlimit (16.0f, static_cast<float> (dblLen - 4), dblBaseSamps + modS);
+            float rp = static_cast<float> (dblPos) - rd;
+            if (rp < 0.0f) rp += static_cast<float> (dblLen);
+            const size_t ri = static_cast<size_t> (rp);
+            const float rf = rp - static_cast<float> (ri);
+            const size_t ri2 = (ri + 1 >= dblLen) ? 0 : (ri + 1);
+
+            sL = dblTiltL.process (y);
+            sR = dblTiltR.process (dblBuf[ri] * (1.0f - rf) + dblBuf[ri2] * rf);
+        }
+        if (++dblPos >= dblLen) dblPos = 0;
+
+        if (doHpf) { sL = hpfL.process (sL); sR = hpfR.process (sR); }
+        if (doLpf) { sL = lpfL.process (sL); sR = lpfR.process (sR); }
+
+        const float dL = sL - dcX1L + dcR * dcY1L; dcX1L = sL; dcY1L = dL;
+        const float dR = sR - dcX1R + dcR * dcY1R; dcX1R = sR; dcY1R = dR;
+
+        if (! isStereo && ! isDoubler)
+        {
+            // True MONO sum (with pan applied cleanly)
+            const float m = 0.5f * (dL + dR) * smOut;
+            sL = juce::jlimit (-2.0f, 2.0f, m * panGainL);
+            sR = juce::jlimit (-2.0f, 2.0f, m * panGainR);
+        }
+        else
+        {
+            sL = juce::jlimit (-2.0f, 2.0f, dL * smOut * panGainL);
+            sR = juce::jlimit (-2.0f, 2.0f, dR * smOut * panGainR);
+        }
+
+        outL[n] = sL;
+        if (outR) outR[n] = sR;
+
+        if (std::abs (sL) > peakL) peakL = std::abs (sL);
+        if (std::abs (sR) > peakR) peakR = std::abs (sR);
+    }
+
+    meterOutL.store (peakL);
+    meterOutR.store (peakR);
+}
+
+void NAMPlayerAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    auto state = apvts.copyState();
+    std::unique_ptr<juce::XmlElement> xml (state.createXml());
+    xml->setAttribute ("activeNamPath", activeNamPath);
+    xml->setAttribute ("irPath", irPath);
+    xml->setAttribute ("slotBActive", slotBActive);
+    copyXmlToBinary (*xml, destData);
+}
+
+void NAMPlayerAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    std::unique_ptr<juce::XmlElement> xmlState (getXmlFromBinary (data, sizeInBytes));
+    if (xmlState != nullptr && xmlState->hasTagName (apvts.state.getType()))
+    {
+        apvts.replaceState (juce::ValueTree::fromXml (*xmlState));
+        slotBActive = xmlState->getBoolAttribute ("slotBActive", false);
+
+        const juce::String p = xmlState->getStringAttribute ("activeNamPath");
+        if (p.isNotEmpty() && juce::File (p).existsAsFile())
+            loadNamFile (juce::File (p));
+
+        const juce::String irp = xmlState->getStringAttribute ("irPath");
+        if (irp.isNotEmpty() && juce::File (irp).existsAsFile())
+            loadIrFile (juce::File (irp));
+    }
+}
+
+juce::AudioProcessorEditor* NAMPlayerAudioProcessor::createEditor()
+{
+    return new NAMPlayerAudioProcessorEditor (*this);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new NAMPlayerAudioProcessor();
+}
