@@ -1,0 +1,38 @@
+name: Build NAMPlayer VST3 (Windows)
+on: [push, workflow_dispatch]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone NeuralAmpModelerCore
+        shell: bash
+        run: |
+          mkdir -p Dependencies
+          git clone --recursive --depth 1 https://github.com/sdatkinson/NeuralAmpModelerCore.git Dependencies/NeuralAmpModelerCore
+
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build NAMPlayer VST3
+        run: cmake --build build --config Release --target NAMPlayer_VST3 -j 4
+
+      - name: Verify VST3 output
+        shell: pwsh
+        run: |
+          if (Test-Path "build/NAMPlayer_artefacts/Release/VST3/NAMPlayer.vst3") {
+            Write-Host "NAMPlayer.vst3 built successfully!"
+            Get-ChildItem -Recurse "build/NAMPlayer_artefacts/Release/VST3/NAMPlayer.vst3"
+          } else {
+            Write-Error "NAMPlayer.vst3 not found!"
+            exit 1
+          }
+
+      - name: Upload Windows VST3 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NAMPlayer-Windows-VST3
+          path: build/NAMPlayer_artefacts/Release/VST3/NAMPlayer.vst3
